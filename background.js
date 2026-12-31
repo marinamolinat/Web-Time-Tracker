@@ -16,8 +16,27 @@ const STORAGE_KEYS = {
   SERVER_UPLOAD_URL: 'serverUploadUrl',
   SERVER_UPLOAD_PASSWORD: 'serverUploadPassword',
   DEVICE_NAME: 'deviceName',
-  USE_EXTERNAL_SERVER: 'useExternalServer'
+  USE_EXTERNAL_SERVER: 'useExternalServer',
+  PROFILE_ID: 'profileId'
 };
+
+/**
+ * Maximum gap since an open session's last heartbeat for it to be resumed
+ * after a service-worker restart. Longer gaps are closed at lastSeenMs so
+ * unobserved time is never attributed.
+ */
+const SESSION_RESUME_MAX_GAP_MS = 3 * 60 * 1000;
+
+/**
+ * Minimum interval between lastSeenMs heartbeat writes for the open session.
+ */
+const SESSION_TOUCH_MIN_MS = 10 * 1000;
+
+/**
+ * Periodic alarm that keeps the open session's heartbeat fresh. Firing an
+ * alarm also wakes a suspended service worker.
+ */
+const HEARTBEAT_ALARM = 'sessionHeartbeat';
 
 /**
  * Global state object tracking current timing session and activity status
@@ -33,6 +52,8 @@ const STATE = {
     isIdle: false,
     lastUserActivity: null,
     hasMediaPlaying: false,
+    sessionId: null,
+    sessionTouchedMs: null,
   },
   _recomputePending: false,
   _activityTimeoutId: null,
@@ -114,6 +135,7 @@ async function addSeconds(domain, seconds, dayKey = todayKeyUTC()) {
 // ============================================================================
 
 import { buildRecords, uploadData } from './utils.js';
+import { putSession, getOpenSessions, closeSession, touchSession } from './sessions.js';
 
 /**
  * Safely extracts response text, returns placeholder on error
@@ -154,6 +176,15 @@ function scheduleHourlyUploadCheck() {
   chrome.alarms.create('hourlyUploadCheck', { periodInMinutes: 60 });
 }
 
+/**
+ * Schedules the per-minute session heartbeat. The alarm also wakes a
+ * suspended service worker so open sessions keep a fresh lastSeenMs even
+ * during quiet periods like video playback.
+ */
+function scheduleSessionHeartbeat() {
+  chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 1 });
+}
+
 // ============================================================================
 // UI UPDATES
 // ============================================================================
@@ -166,6 +197,132 @@ function updateIcon(active) {
     ? { 128: "icons/icon128-active.png" }
     : { 128: "icons/icon128-inactive.png" };
   chrome.action.setIcon({ path }).catch(err => console.warn('setIcon failed:', err));
+}
+
+// ============================================================================
+// SESSION PERSISTENCE (IndexedDB, one record per contiguous tracking run)
+// ============================================================================
+
+/**
+ * Stable local profile ID, generated once and kept in chrome.storage.local
+ * so session records can be attributed to this install in a future sync.
+ */
+let _profileIdPromise = null;
+function getProfileId() {
+  if (!_profileIdPromise) {
+    _profileIdPromise = (async () => {
+      const { [STORAGE_KEYS.PROFILE_ID]: existing } = await chrome.storage.local.get(STORAGE_KEYS.PROFILE_ID);
+      if (existing) return existing;
+      const id = crypto.randomUUID();
+      await chrome.storage.local.set({ [STORAGE_KEYS.PROFILE_ID]: id });
+      return id;
+    })();
+  }
+  return _profileIdPromise;
+}
+
+/**
+ * Serializes IndexedDB session writes so create/close calls for the same or
+ * consecutive sessions cannot land out of order and clobber each other.
+ */
+let _sessionOpQueue = Promise.resolve();
+function enqueueSessionOp(op) {
+  const run = _sessionOpQueue.then(op);
+  _sessionOpQueue = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Starts a timing session for a domain and opens its IndexedDB record.
+ * The record is written open so a service-worker suspension mid-session
+ * leaves recoverable state instead of losing the whole session.
+ */
+function startTiming(domain, tabId, windowId) {
+  const now = Date.now();
+  const sessionId = crypto.randomUUID();
+  STATE.current.tabId = tabId;
+  STATE.current.windowId = windowId;
+  STATE.current.domain = domain;
+  STATE.current.startMs = now;
+  STATE.current.isTiming = true;
+  STATE.current.sessionId = sessionId;
+  STATE.current.sessionTouchedMs = now;
+  updateIcon(true);
+
+  enqueueSessionOp(async () => putSession({
+    id: sessionId,
+    profileId: await getProfileId(),
+    domain,
+    startMs: now,
+    endMs: null,
+    lastSeenMs: now,
+    open: 1,
+  })).catch(err => console.warn('[TimeTracker] session create failed:', err));
+}
+
+/**
+ * Closes the IndexedDB record of the current session at the given timestamp.
+ */
+function closeSessionRecord(endMs) {
+  const { sessionId, domain, startMs } = STATE.current;
+  STATE.current.sessionId = null;
+  STATE.current.sessionTouchedMs = null;
+  if (!sessionId) return;
+  enqueueSessionOp(async () => closeSession(sessionId, endMs, {
+    profileId: await getProfileId(),
+    domain,
+    startMs,
+  })).catch(err => console.warn('[TimeTracker] session close failed:', err));
+}
+
+/**
+ * Refreshes the open session record's heartbeat, throttled to
+ * SESSION_TOUCH_MIN_MS unless `force`d (e.g. by the heartbeat alarm).
+ */
+function touchSessionIfDue(force = false) {
+  const { isTiming, sessionId, sessionTouchedMs } = STATE.current;
+  if (!isTiming || !sessionId) return;
+  const now = Date.now();
+  if (!force && now - (sessionTouchedMs || 0) < SESSION_TOUCH_MIN_MS) return;
+  STATE.current.sessionTouchedMs = now;
+  enqueueSessionOp(() => touchSession(sessionId, now))
+    .catch(err => console.warn('[TimeTracker] session touch failed:', err));
+}
+
+/**
+ * Recovers session records left open by service-worker suspension.
+ * At most one session can be legitimately open; extras are closed at their
+ * last observed heartbeat. The most recent one is adopted as the live session
+ * if the unobserved gap is short enough to plausibly be continuous activity —
+ * otherwise it is closed at lastSeenMs so dead time is never counted.
+ */
+async function recoverOpenSessions() {
+  const opens = await getOpenSessions();
+  if (!opens.length) return;
+
+  const now = Date.now();
+  opens.sort((a, b) => (b.lastSeenMs || b.startMs) - (a.lastSeenMs || a.startMs));
+  const [latest, ...rest] = opens;
+
+  for (const rec of rest) {
+    enqueueSessionOp(() => closeSession(rec.id, rec.lastSeenMs || rec.startMs, rec))
+      .catch(err => console.warn('[TimeTracker] orphan close failed:', err));
+  }
+
+  const lastSeen = latest.lastSeenMs || latest.startMs;
+  if (!STATE.current.isTiming && now - lastSeen <= SESSION_RESUME_MAX_GAP_MS) {
+    STATE.current.isTiming = true;
+    STATE.current.domain = latest.domain;
+    STATE.current.startMs = latest.startMs;
+    STATE.current.sessionId = latest.id;
+    STATE.current.tabId = null;
+    STATE.current.windowId = null;
+    STATE.current.sessionTouchedMs = lastSeen;
+    updateIcon(true);
+  } else {
+    enqueueSessionOp(() => closeSession(latest.id, lastSeen, latest))
+      .catch(err => console.warn('[TimeTracker] orphan close failed:', err));
+  }
 }
 
 // ============================================================================
@@ -187,6 +344,7 @@ function stopTiming(reason = 'unknown') {
     console.warn('[TimeTracker] stopTiming: inconsistent state', { domain, startMs, reason });
     STATE.current.isTiming = false;
     STATE.current.startMs = null;
+    closeSessionRecord(now);
     updateIcon(false);
     return;
   }
@@ -215,6 +373,7 @@ function stopTiming(reason = 'unknown') {
     }
   }
 
+  closeSessionRecord(now);
   STATE.current.startMs = null;
   STATE.current.isTiming = false;
   updateIcon(false);
@@ -258,6 +417,7 @@ async function recomputeTracking(reason = 'event') {
     if (!canTrack || !newDomain) {
       if (currentlyTiming) stopTiming(`pause:${reason}`);
       STATE.current.isTiming = false;
+      closeSessionRecord(Date.now());
       updateIcon(false);
       return;
     }
@@ -265,7 +425,12 @@ async function recomputeTracking(reason = 'event') {
     const sameTab = STATE.current.tabId === newTabId;
     const sameDomain = STATE.current.domain === newDomain;
 
-    if (currentlyTiming && sameTab && sameDomain) {
+    // A session recovered from storage has no tabId yet; on the same domain
+    // it is the same continuous session, not a switch.
+    if (currentlyTiming && sameDomain && (sameTab || STATE.current.tabId == null)) {
+      STATE.current.tabId = newTabId;
+      STATE.current.windowId = newWindowId;
+      touchSessionIfDue();
       return;
     }
 
@@ -276,12 +441,7 @@ async function recomputeTracking(reason = 'event') {
       stopTiming(`switch:${reason}`);
     }
 
-    STATE.current.tabId = newTabId;
-    STATE.current.windowId = newWindowId;
-    STATE.current.domain = newDomain;
-    STATE.current.startMs = Date.now();
-    STATE.current.isTiming = true;
-    updateIcon(true);
+    startTiming(newDomain, newTabId, newWindowId);
   }, 0);
 }
 
@@ -296,6 +456,7 @@ chrome.runtime.onInstalled.addListener(() => {
   updateIcon(false);
   chrome.idle.setDetectionInterval(60);
   scheduleHourlyUploadCheck();
+  scheduleSessionHeartbeat();
   recomputeTracking('installed');
 });
 
@@ -306,6 +467,7 @@ chrome.runtime.onStartup.addListener(() => {
   updateIcon(false);
   chrome.idle.setDetectionInterval(60);
   scheduleHourlyUploadCheck();
+  scheduleSessionHeartbeat();
   recomputeTracking('startup');
 });
 
@@ -315,6 +477,10 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'hourlyUploadCheck') {
     maybeUploadIfDue('alarm').catch(console.warn);
+  }
+  if (alarm.name === HEARTBEAT_ALARM) {
+    touchSessionIfDue(true);
+    recomputeTracking('heartbeat');
   }
 });
 
@@ -460,3 +626,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 });
+
+// ============================================================================
+// SERVICE WORKER INIT
+// ============================================================================
+
+/**
+ * Runs on every service-worker wake: ensures the heartbeat alarm exists,
+ * syncs the real idle state, recovers any session left open by a previous
+ * suspension, and reconciles tracking with the current active tab.
+ */
+(async function init() {
+  scheduleSessionHeartbeat();
+  try {
+    const idleState = await chrome.idle.queryState(60);
+    STATE.current.isIdle = idleState === 'idle' || idleState === 'locked';
+  } catch (e) {
+    console.warn('[TimeTracker] idle.queryState failed:', e);
+  }
+  try {
+    await recoverOpenSessions();
+  } catch (e) {
+    console.warn('[TimeTracker] session recovery failed:', e);
+  }
+  recomputeTracking('init');
+})();
