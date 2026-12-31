@@ -86,15 +86,26 @@ function domainFromUrl(url) {
 }
 
 /**
+ * Serializes statsByDay writes. Each write is a read-modify-write cycle, so
+ * concurrent calls (rapid tab switches, day-boundary splits) would race and
+ * silently drop recorded time.
+ */
+let _statsWriteQueue = Promise.resolve();
+
+/**
  * Adds seconds to a domain's total for a specific day
  * Creates day/domain entries if they don't exist
  */
 async function addSeconds(domain, seconds, dayKey = todayKeyUTC()) {
   if (!domain || seconds <= 0) return;
-  const { [STORAGE_KEYS.STATS]: stats = {} } = await chrome.storage.local.get(STORAGE_KEYS.STATS);
-  if (!stats[dayKey]) stats[dayKey] = {};
-  stats[dayKey][domain] = (stats[dayKey][domain] || 0) + Math.round(seconds);
-  await chrome.storage.local.set({ [STORAGE_KEYS.STATS]: stats });
+  const write = _statsWriteQueue.then(async () => {
+    const { [STORAGE_KEYS.STATS]: stats = {} } = await chrome.storage.local.get(STORAGE_KEYS.STATS);
+    if (!stats[dayKey]) stats[dayKey] = {};
+    stats[dayKey][domain] = (stats[dayKey][domain] || 0) + Math.round(seconds);
+    await chrome.storage.local.set({ [STORAGE_KEYS.STATS]: stats });
+  });
+  _statsWriteQueue = write.catch(() => {});
+  await write;
 }
 
 
@@ -257,6 +268,14 @@ async function recomputeTracking(reason = 'event') {
     if (currentlyTiming && sameTab && sameDomain) {
       return;
     }
+
+    // A different tab or domain became active while a session was running:
+    // persist its elapsed time before overwriting the session's start
+    // timestamp, otherwise the previous domain's time is silently discarded.
+    if (currentlyTiming) {
+      stopTiming(`switch:${reason}`);
+    }
+
     STATE.current.tabId = newTabId;
     STATE.current.windowId = newWindowId;
     STATE.current.domain = newDomain;
