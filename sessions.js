@@ -119,3 +119,7 @@ function closeSession(id, endMs, fallback = {}) {
 }
 
 export { putSession, getOpenSessions, getAllSessions, touchSession, closeSession };
+
+export function clearSessions() {
+  return withStore('readwrite', store => requestToPromise(store.clear()));
+}

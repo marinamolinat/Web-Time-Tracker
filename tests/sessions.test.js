@@ -5,12 +5,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  RealDate, WINDOW_ID_NONE, installClock, loadExtension, flush,
+  browse, RealDate, WINDOW_ID_NONE, installClock, loadExtension, flush,
   setActiveTab, secondsFor, getAllSessions, registerCleanup,
 } from './harness.js';
 
 const DAY = '2026-01-15';
-const T0 = RealDate.UTC(2026, 0, 15, 12, 0, 0);
+const T0 = +new RealDate(2026, 0, 15, 12, 0, 0);
 
 registerCleanup();
 
@@ -30,12 +30,12 @@ test('a tab switch produces two distinct session records', async () => {
   setActiveTab(env, 'https://site-a.example/', 1);
   chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
   await flush();
-  clock.advance(120_000);
+  await browse(clock, 120_000);
 
   setActiveTab(env, 'https://site-b.example/', 2);
   chrome.tabs.onActivated.fire({ tabId: 2, windowId: 1 });
   await flush();
-  clock.advance(180_000);
+  await browse(clock, 180_000);
 
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
@@ -62,12 +62,12 @@ test('repeated visits produce separate records (Instagram 4-4:25, GitHub 4:25-4:
   setActiveTab(env, 'https://instagram.com/', 1);
   chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
   await flush();
-  clock.advance(25 * 60_000); // 4:00 -> 4:25
+  await browse(clock, 25 * 60_000); // 4:00 -> 4:25
 
   setActiveTab(env, 'https://github.com/', 2);
   chrome.tabs.onActivated.fire({ tabId: 2, windowId: 1 });
   await flush();
-  clock.advance(15 * 60_000); // 4:25 -> 4:40
+  await browse(clock, 15 * 60_000); // 4:25 -> 4:40
 
   // Untracked gap: user leaves Chrome for 5 minutes.
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
@@ -78,7 +78,7 @@ test('repeated visits produce separate records (Instagram 4-4:25, GitHub 4:25-4:
   setActiveTab(env, 'https://instagram.com/', 1);
   chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
   await flush();
-  clock.advance(15 * 60_000); // 4:45 -> 5:00
+  await browse(clock, 15 * 60_000); // 4:45 -> 5:00
 
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
@@ -162,7 +162,7 @@ test('service-worker restart resumes a recent open session instead of duplicatin
   // Heartbeat persists lastSeenMs, then the worker is suspended.
   chrome.alarms.onAlarm.fire({ name: 'sessionHeartbeat' });
   await flush();
-  clock.advance(90_000); // unobserved gap, under the 3-minute resume limit
+  clock.advance(90_000); // unobserved gap, under the 100-second resume limit
 
   await restartServiceWorker();
   await flush();

@@ -1,193 +1,67 @@
 # Web Time Tracker
 
-A Chrome extension that intelligently tracks time spent on websites.
+A local Chrome extension for macOS. Review your browsing day and choose whether sustained feed use should start a break. **Monitoring only is the default.** No account, server, build step or network service is needed.
 
-## Features
+## Install or update
 
-- **Smart tracking**: Tracks time only when you're actively using websites
-- **Pie chart data visualization**: View top 10 domains by total duration with color-coded segments
-- **Line chart data visualization**: Track daily usage patterns with hours-per-day graph
-- **Local Storage**: All data stored locally in Chrome
-- **External Server Upload**: Optional automatic uploads to your own server every 12 hours
+1. Use Chrome 120 or newer. Open `chrome://extensions` and enable Developer mode.
+2. If this checkout is already loaded, click **Reload** on its card. Otherwise choose **Load unpacked** and select the project directory containing `manifest.json`. Keep the same path and extension ID to retain existing local data. Uninstalling can erase that data.
+3. Reload any already open Instagram, Reddit and YouTube tabs so they receive the current content script. Allow site access on these three services for detection and cooldowns.
+4. Pin the extension. Its popup shows the current session, today's totals, flagged time and pauses. Open the dashboard from the popup or right-click the extension and choose **Options**.
+5. Repeat in each desired Chrome profile. Each has an independent profile ID, history, settings and cooldowns. Incognito is excluded.
 
-## Installation
+**Overview** shows sessions in local time, gaps between them, daily totals and reasons for estimated feed activity. Use the arrows or date picker to change days. Gaps mean no session was recorded. **History** shows daily hours, site shares and the full summary table. **Settings** contains mode, sites, thresholds and data tools.
 
-1. Download or clone this repository
-2. Open Chrome and navigate to `chrome://extensions/`
-3. Enable "Developer mode" (toggle in top-right corner)
-4. Click "Load unpacked"
-5. Select the extension directory
+## Choose how to interrupt a feed
 
-## Usage
+Start in monitoring mode. After reviewing a few flags, choose **Start an automatic cooldown** in Settings and save if you want breaks. Default rules require 10 minutes and 12 qualifying movements, then pause that site's eligible feeds for 30 minutes. You can set 1–120 minutes, 2–100 movements and 1–180 minutes of cooldown. Unchecked sites still contribute to ordinary browsing totals.
 
-### Popup View
-Click the extension icon next to the URL bar (if pinned) or in extensions menu (puzzle icon) to see:
-- Currently tracked domain with session time
-- Today's total time for the current domain
-- List of all domains visited today with durations
-- Today's overall total time
+A paused feed shows a modal with the reason, countdown and local return time. It pauses page media and resists Escape. Reopening the feed or switching tabs keeps the deadline. To recover early, open **Settings**, select **Monitor only**, type **CHANGE** and save. This clears all pauses. Disabling one site removes its pause. Chrome's own extension controls remain available. Clearing browsing data keeps settings and active deadlines.
 
-### Options Page
-Right-click the extension icon → Options (or click "Options" link in popup)
+| Site | Eligible surfaces | Available during a pause |
+| --- | --- | --- |
+| Instagram | Home, Explore landing page, Reels feed | Direct messages, profiles, individual posts and singular /reel/ links |
+| Reddit | Home, popular, all, subreddit listings and common sorts | Threads, comments, search, wiki |
+| YouTube | Home, Shorts, repeated changes of watch videos after input | Search, playlists and individual watch pages. On regular watch pages the extension tries to hide related videos during a pause. |
 
-#### Actions
-- **Show Pie Chart**: View top 10 domains by total time across all days
-- **Show Line Chart**: View daily usage patterns (hours per day)
-- **Import JSON**: Load tracking data from a JSON file (merges with existing data)
-- **Export JSON**: Download all tracking data as JSON file
-- **Reset Data**: Clear all stored tracking data
+### What counts
 
-## Import/Export JSON Format
+- Only a focused, active HTTP(S) tab in a non-minimized Chrome window counts. Chrome's idle cutoff is 60 seconds. A locked computer, background media, another foreground app and blocked feeds stop tracking. The idle grace period can include time after the last input.
+- Detection starts at the first movement. Ordinary feeds require a trusted gesture and a scroll within one second. Reels and Shorts can use a gesture alone because players may animate without scrolling. A click or Enter within eight seconds of a video change can count a transition. A single long video and ordinary autoplay don't qualify by duration.
+- Count at most one movement every three seconds. Visible, focused pages check in every five seconds. More than 30 seconds between signals or 90 seconds between movements breaks continuity. Changing tab, leaving the eligible surface, losing focus or restarting the worker resets the in-memory detector.
+- The first movement meeting both limits records one flag. Monitoring extends it through later qualifying movements. The explanation reflects the initial trigger. Flagged time is a subset of browsing time, never added on top of it.
+- These are estimates. Repeated deliberate browsing, scrolling a nested pane, player gestures at an endpoint or clicks near autoplay may qualify. Slow scrolling, dragging a scrollbar, new site layouts, unknown URLs and missing signals can be missed. Watch URLs cannot prove intent. The extension preserves the player and relies on known recommendation selectors. Blocking is a browser aid, not a tamper-proof lock.
 
-Both import and export use the same JSON format - an array of records:
+## Data and recovery
 
-```json
-[
-  {
-    "date": "2025-08-27",
-    "domain": "github.com",
-    "seconds": 3600
-  },
-  {
-    "date": "2025-08-27",
-    "domain": "stackoverflow.com",
-    "seconds": 1800
-  },
-  {
-    "date": "2025-08-28",
-    "domain": "example.com",
-    "seconds": 900
-  }
-]
+Chrome's tabs permission supplies the active address. Only the domain is saved. Content scripts run on the three site families and report coarse activity. Routes and transition identifiers are used transiently. There is no page text, key value, screenshot, full URL log, cloud sync, AI analysis or upload. The old uploader and its alarm are retired. Previously stored server configuration is unused and left untouched.
+
+- IndexedDB keeps individual sessions with UUID, profile ID, domain, start, end and last observation in epoch milliseconds. A 30-second alarm checks continuity. A browser-session marker distinguishes worker suspension from a new browser process. A recent continuous visit may bridge up to 100 seconds between observations. Longer gaps and browser exits close at the last observation, which can omit the final seconds. A journal prevents applying totals twice if a close is interrupted.
+- Chrome local storage holds daily seconds, profile ID, preferences, flagged intervals and deadlines. New totals split at local midnight. Existing UTC totals retain their dates because older summaries lack reliable timestamps. Time zone changes and legacy or imported data can cause discrepancies with the timeline. No sessions are inferred from totals.
+- JSON export and import cover **daily summaries only**. Format example: `[{"date":"2026-01-15","domain":"example.org","seconds":120}]`. Import keeps the larger value for each date and domain so retries are safe. It cannot combine profiles accurately. Store exports privately. **Clear data** requires typing **DELETE** and removes sessions, summaries and detections. Local history otherwise remains until cleared, subject to Chrome storage limits.
+
+### Local integration boundary
+
+This checkout has no Flask/SQLite backend or compatible local API. There is no server setup or cross-profile synchronization in this version. The previous upload format contained only aggregate totals and cleared local data after upload.
+
+For future integration, use the dashboard snapshot in `background.js` and the pure daily projection in `dashboard.js`. Read closed records through `getAllSessions()` in `sessions.js`. Detections carry `id, profileId, site, surface, startMs, endMs, reason`. A future loopback adapter should upsert both record types by (profileId, id), accept an extended end time for the same flag, retry from retained local records, and fetch intervals overlapping the requested local day. Reconcile overlapping sessions before computing combined totals. Share site deadlines with explicit cancellation and expiry across opted-in profiles only. No endpoint is assumed.
+
+## Verify and review
+
+Run `npm ci` and `npm test` with Node 22 or newer. Tests use an isolated Chrome mock, fake clock and in-memory IndexedDB. Run `TZ=America/Los_Angeles npm test` to check a different local time zone.
+
+For an optional real-browser smoke test on macOS, install the test browser inside the ignored project folder. The script launches a fresh temporary profile, intercepts HTTP(S) page requests with synthetic HTML, and sets a one-minute threshold and cooldown there. It never connects to a personal Chrome profile. Allow about two minutes for Reddit and just over one minute each for the other sites.
+
+```sh
+npm install --prefix .local-test --cache .local-test/cache playwright
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.local-test/browsers"
+export TMPDIR="$PWD/.local-test"
+.local-test/node_modules/.bin/playwright install chromium --no-shell
+node scripts/browser-check.mjs reddit
+node scripts/browser-check.mjs instagram
+node scripts/browser-check.mjs youtube
 ```
 
-| Field     | Type   | Description                         |
-| --------- | ------ | ----------------------------------- |
-| `date`    | string | Date in `YYYY-MM-DD` format (UTC)   |
-| `domain`  | string | Website domain (e.g., `github.com`) |
-| `seconds` | number | Time spent in seconds               |
+For a manual check in monitoring mode, switch between two sites, leave Chrome briefly, then inspect Overview. Check that the gap and both domains appear. For real cooldown testing use a separate temporary Chrome profile. Open a feed, set a one-minute threshold with four movements and a one-minute break, then scroll regularly for over a minute. Confirm reload stays blocked, an intentional page remains available and the feed returns after expiry.
 
-**Import behavior**: When importing, data is **merged** with existing data. If a record for the same date and domain already exists, the seconds are added together.
-
-#### Gathered Data
-- View all tracked entries (date, domain, duration)
-- See total entry count
-- Scrollable table with all historical data
-
-#### External Server Upload
-Enable checkbox to use external server for data backup:
-- **Server Upload URL**: Your server endpoint (e.g., `https://example.com/api/web-time-tracker/data`)
-- **Server Upload Password**: Authentication password sent in request headers
-- **Device Name**: Identifier for this device in uploaded data
-- **Automatic Upload**: Runs every 12 hours automatically
-- **Manual Upload**: Click "Upload Data" button anytime
-
-## How Tracking Works
-
-The extension tracks time when **ALL** of these conditions are met:
-
-1. **Valid Page**: HTTP or HTTPS websites only (not chrome://, file://, etc.)
-2. **System Active**: Computer is not idle or locked
-3. **At least ONE of**:
-   - Chrome window is focused
-   - Recent user activity (within last 10 seconds) on visible tab
-   - Media playing (video/audio) AND tab is visible
-
-### Tracking Stops When:
-- Switch to different app (unless media playing or recent activity)
-- System goes idle/locked
-- Tab becomes hidden/minimized
-- Navigate to non-HTTP(S) page
-- No activity for 10+ seconds (if not focused and no media)
-- Media pauses or tab becomes hidden
-
-## Data Storage
-
-Data is stored locally in `chrome.storage.local` with this structure:
-
-```json
-{
-  "statsByDay": {
-    "2025-11-27": {
-      "example.com": 3600,
-      "github.com": 1800
-    },
-    "2025-11-28": {
-      "stackoverflow.com": 2400
-    }
-  }
-}
-```
-
-Times are stored in **seconds** per domain per UTC day.
-
-## Server Upload Format
-
-When uploading to an external server, data is sent as POST request:
-
-**Headers:**
-- `Content-Type: application/json`
-- `password: <your-password>`
-
-**Body:**
-```json
-{
-  "deviceName": "My Laptop",
-  "data": [
-    {
-      "date": "2025-11-27",
-      "domain": "example.com",
-      "duration": 3600
-    }
-  ]
-}
-```
-
-## Development
-
-### Debug Service Worker
-To see console logs from background.js:
-1. Go to `chrome://extensions/`
-2. Find "Web Time Tracker"
-3. Click "service worker" link
-4. Developer console will open with background script logs
-
-### File Structure
-- `background.js` - Service worker handling time tracking logic
-- `content.js` - Content script for user activity detection
-- `popup.html/js` - Extension popup interface
-- `options.html/js` - Settings and data visualization page
-- `utils.js` - Shared utilities for data processing and upload
-- `manifest.json` - Extension configuration (Manifest V3)
-
-### Key Components
-
-**Activity Detection (`content.js`):**
-- Throttled event listeners (500ms) for user interactions
-- Media playback detection every 2 seconds
-- Page visibility API integration
-
-**Tracking Logic (`background.js`):**
-- State management with focus, idle, and activity tracking
-- UTC day boundary handling for accurate daily stats
-- Automatic upload scheduling via chrome.alarms
-
-**Data Visualization (`options.js`):**
-- Canvas-based pie chart with donut design
-- Line chart with gradient colors and grid
-- High DPI support for crisp rendering
-
-## Privacy
-
-- **All data stored locally** in your browser
-- **No telemetry or analytics** sent to third parties
-- **Optional server upload** only if you configure it
-- **You control your data** with export and reset options
-
-## License
-
-See LICENSE file for details.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit issues or pull requests.
+Review tracked edits with `git diff` and list new files with `git status --short`. The detector and its tests are in `detector.js` and `tests/detector.test.js`. The service worker owns timing and restrictions, while `content.js` implements the in-page break. See [LICENSE](LICENSE).

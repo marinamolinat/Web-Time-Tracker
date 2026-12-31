@@ -49,8 +49,14 @@ export async function loadExtension() {
   const env = { activeTab: null, focused: true, idleState: 'active', alarms: {} };
   const listenerLists = [];
 
+  const session = {};
   const chrome = {
     storage: {
+      session: {
+        get: async key => ({ [key]: session[key] }),
+        set: async obj => Object.assign(session, obj),
+        clear: async () => { for (const name of Object.keys(session)) delete session[name]; },
+      },
       local: {
         get: async (key) => {
           if (typeof key === 'string') return { [key]: storage[key] };
@@ -62,6 +68,7 @@ export async function loadExtension() {
       },
     },
     tabs: {
+      sendMessage: async () => {},
       onActivated: makeEvent(listenerLists),
       onUpdated: makeEvent(listenerLists),
       onRemoved: makeEvent(listenerLists),
@@ -85,6 +92,7 @@ export async function loadExtension() {
       onAlarm: makeEvent(listenerLists),
     },
     runtime: {
+      getURL: page => 'chrome-extension://test/' + page,
       onInstalled: makeEvent(listenerLists),
       onStartup: makeEvent(listenerLists),
       onMessage: makeEvent(listenerLists),
@@ -145,4 +153,16 @@ export function registerCleanup() {
     globalThis.Date = RealDate;
     globalThis.setInterval = realSetInterval;
   });
+}
+
+// Simulate the periodic Chrome alarm on longer uninterrupted visits.
+// Leave clock.advance available for suspension and sleep tests.
+export async function browse(clock, ms) {
+  while (ms > 90000) {
+    clock.advance(90000);
+    chrome.alarms.onAlarm.fire({name:'sessionHeartbeat'});
+    await flush();
+    ms -= 90000;
+  }
+  clock.advance(ms);
 }

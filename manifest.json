@@ -1,27 +1,45 @@
 {
-    "manifest_version": 3,
-    "name": "Web Time Tracker",
-    "version": "1.0.0",
-    "description": "Track and reports time spent per domain across tabs and windows",
-    "permissions": ["tabs", "storage", "idle", "alarms"],
-    "host_permissions": ["<all_urls>"],
-    "background": { "service_worker": "background.js", "type": "module" },
-    "content_scripts": [
-        {
-            "matches": ["http://*/*", "https://*/*"],
-            "js": ["content.js"],
-            "run_at": "document_end"
-        }
-    ],
-    "icons": {
-        "128": "icons/icon128-active.png"
+  "manifest_version": 3,
+  "incognito": "not_allowed",
+  "name": "Web Time Tracker",
+  "version": "1.0.0",
+  "description": "See daily browsing sessions and choose optional feed breaks. Stored locally in this profile.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "idle",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.instagram.com/*",
+        "*://*.reddit.com/*",
+        "*://*.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "icons": {
+    "128": "icons/icon128-active.png"
+  },
+  "action": {
+    "default_title": "Web Time Tracker",
+    "default_icon": {
+      "128": "icons/icon128-active.png"
     },
-    "action": {
-        "default_title": "Web Time Tracker",
-        "default_icon": {
-        "128": "icons/icon128-active.png"
-        },
-        "default_popup": "popup.html"
-    },
-    "options_page": "options.html"
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html",
+  "minimum_chrome_version": "120",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'"
+  }
 }
