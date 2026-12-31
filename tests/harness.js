@@ -71,6 +71,7 @@ export async function loadExtension() {
     windows: {
       onFocusChanged: makeEvent(listenerLists),
       getCurrent: (cb) => cb({ focused: env.focused }),
+      getLastFocused: async () => ({ focused: env.focused, type: 'normal' }),
       get: async () => ({ type: 'normal' }),
       WINDOW_ID_NONE,
     },

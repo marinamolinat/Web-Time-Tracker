@@ -17,7 +17,8 @@ const STORAGE_KEYS = {
   SERVER_UPLOAD_PASSWORD: 'serverUploadPassword',
   DEVICE_NAME: 'deviceName',
   USE_EXTERNAL_SERVER: 'useExternalServer',
-  PROFILE_ID: 'profileId'
+  PROFILE_ID: 'profileId',
+  RECOVERY_APPLIED: 'recoveryApplied'
 };
 
 /**
@@ -112,21 +113,42 @@ function domainFromUrl(url) {
  * silently drop recorded time.
  */
 let _statsWriteQueue = Promise.resolve();
+function enqueueStatsWrite(op) {
+  const run = _statsWriteQueue.then(op);
+  _statsWriteQueue = run.catch(() => {});
+  return run;
+}
 
 /**
  * Adds seconds to a domain's total for a specific day
  * Creates day/domain entries if they don't exist
  */
-async function addSeconds(domain, seconds, dayKey = todayKeyUTC()) {
-  if (!domain || seconds <= 0) return;
-  const write = _statsWriteQueue.then(async () => {
+function addSeconds(domain, seconds, dayKey = todayKeyUTC()) {
+  if (!domain || seconds <= 0) return Promise.resolve();
+  return enqueueStatsWrite(async () => {
     const { [STORAGE_KEYS.STATS]: stats = {} } = await chrome.storage.local.get(STORAGE_KEYS.STATS);
     if (!stats[dayKey]) stats[dayKey] = {};
     stats[dayKey][domain] = (stats[dayKey][domain] || 0) + Math.round(seconds);
     await chrome.storage.local.set({ [STORAGE_KEYS.STATS]: stats });
   });
-  _statsWriteQueue = write.catch(() => {});
-  await write;
+}
+
+/**
+ * Splits an elapsed interval into per-UTC-day seconds.
+ */
+function splitByDay(startMs, endMs) {
+  const splits = [];
+  let cursorMs = startMs;
+  let cursorDay = dayKeyFromMs(cursorMs);
+  const endDay = dayKeyFromMs(endMs);
+  while (cursorDay !== endDay) {
+    const dayEndMs = endOfDayMsUTC(cursorDay);
+    splits.push({ dayKey: cursorDay, seconds: (dayEndMs - cursorMs + 1) / 1000 });
+    cursorDay = nextDayKey(cursorDay);
+    cursorMs = dayEndMs + 1;
+  }
+  splits.push({ dayKey: endDay, seconds: (endMs - cursorMs) / 1000 });
+  return splits;
 }
 
 
@@ -290,11 +312,84 @@ function touchSessionIfDue(force = false) {
 }
 
 /**
+ * Applies a recovered session's elapsed time to statsByDay exactly once.
+ * The totals update and the per-session marker are written in a single
+ * atomic storage.local.set: a crash before the set retries cleanly (the
+ * record is still open); a crash after it is skipped on the next wake.
+ */
+async function applyRecoveredTotals(rec, endMs) {
+  const {
+    [STORAGE_KEYS.STATS]: stats = {},
+    [STORAGE_KEYS.RECOVERY_APPLIED]: applied = {},
+  } = await chrome.storage.local.get([STORAGE_KEYS.STATS, STORAGE_KEYS.RECOVERY_APPLIED]);
+  if (applied[rec.id]) return;
+  for (const { dayKey, seconds } of splitByDay(rec.startMs, endMs)) {
+    if (!rec.domain || seconds <= 0) continue;
+    if (!stats[dayKey]) stats[dayKey] = {};
+    stats[dayKey][rec.domain] = (stats[dayKey][rec.domain] || 0) + Math.round(seconds);
+  }
+  applied[rec.id] = true;
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.STATS]: stats,
+    [STORAGE_KEYS.RECOVERY_APPLIED]: applied,
+  });
+}
+
+/**
+ * Removes the once-applied marker after the record is safely closed.
+ * Serialized through the stats queue so it can't clobber a concurrent apply.
+ */
+function clearRecoveredMark(sessionId) {
+  return enqueueStatsWrite(async () => {
+    const { [STORAGE_KEYS.RECOVERY_APPLIED]: applied = {} } =
+      await chrome.storage.local.get(STORAGE_KEYS.RECOVERY_APPLIED);
+    if (!(sessionId in applied)) return;
+    delete applied[sessionId];
+    await chrome.storage.local.set({ [STORAGE_KEYS.RECOVERY_APPLIED]: applied });
+  });
+}
+
+/**
+ * Closes a session orphaned by service-worker suspension: first applies its
+ * observed elapsed time to statsByDay (exactly once), then closes the record.
+ */
+function closeRecoveredSession(rec, endMs) {
+  enqueueSessionOp(async () => {
+    await enqueueStatsWrite(() => applyRecoveredTotals(rec, endMs));
+    await closeSession(rec.id, endMs, rec);
+    await clearRecoveredMark(rec.id);
+  }).catch(err => console.warn('[TimeTracker] recovered session close failed:', err));
+}
+
+/**
+ * Whether an orphaned session can be resumed as continuous activity:
+ * the worker must not already be timing, the system must be trackable
+ * (focused/recent activity/media, not idle), and the active tab must still
+ * be on the same domain.
+ */
+async function canResumeSession(domain) {
+  if (STATE.current.isTiming || STATE.current.isIdle) return false;
+  const hasRecentUserActivity = STATE.current.lastUserActivity &&
+    (Date.now() - STATE.current.lastUserActivity) < 10000;
+  if (!STATE.current.isFocused && !hasRecentUserActivity && !STATE.current.hasMediaPlaying) {
+    return false;
+  }
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return !!tab?.url && domainFromUrl(tab.url) === domain;
+  } catch (e) {
+    console.warn('[TimeTracker] tabs.query failed:', e);
+    return false;
+  }
+}
+
+/**
  * Recovers session records left open by service-worker suspension.
  * At most one session can be legitimately open; extras are closed at their
  * last observed heartbeat. The most recent one is adopted as the live session
- * if the unobserved gap is short enough to plausibly be continuous activity —
- * otherwise it is closed at lastSeenMs so dead time is never counted.
+ * only when continuity can be established — short heartbeat gap AND the user
+ * is still active on the same domain — otherwise it is closed at lastSeenMs
+ * so unobserved time is never attributed to the wrong domain.
  */
 async function recoverOpenSessions() {
   const opens = await getOpenSessions();
@@ -305,12 +400,11 @@ async function recoverOpenSessions() {
   const [latest, ...rest] = opens;
 
   for (const rec of rest) {
-    enqueueSessionOp(() => closeSession(rec.id, rec.lastSeenMs || rec.startMs, rec))
-      .catch(err => console.warn('[TimeTracker] orphan close failed:', err));
+    closeRecoveredSession(rec, rec.lastSeenMs || rec.startMs);
   }
 
   const lastSeen = latest.lastSeenMs || latest.startMs;
-  if (!STATE.current.isTiming && now - lastSeen <= SESSION_RESUME_MAX_GAP_MS) {
+  if (now - lastSeen <= SESSION_RESUME_MAX_GAP_MS && await canResumeSession(latest.domain)) {
     STATE.current.isTiming = true;
     STATE.current.domain = latest.domain;
     STATE.current.startMs = latest.startMs;
@@ -320,8 +414,7 @@ async function recoverOpenSessions() {
     STATE.current.sessionTouchedMs = lastSeen;
     updateIcon(true);
   } else {
-    enqueueSessionOp(() => closeSession(latest.id, lastSeen, latest))
-      .catch(err => console.warn('[TimeTracker] orphan close failed:', err));
+    closeRecoveredSession(latest, lastSeen);
   }
 }
 
@@ -349,28 +442,8 @@ function stopTiming(reason = 'unknown') {
     return;
   }
 
-  let cursorMs = startMs;
-  let cursorDay = dayKeyFromMs(cursorMs);
-  const nowDay = dayKeyFromMs(now);
-
-  if (cursorDay === nowDay) {
-    const deltaSec = (now - cursorMs) / 1000;
-    addSeconds(domain, deltaSec, cursorDay).catch(console.error);
-  } else {
-    while (cursorDay !== nowDay) {
-      const endMs = endOfDayMsUTC(cursorDay);
-      const deltaSec = (endMs - cursorMs + 1) / 1000;
-      addSeconds(domain, deltaSec, cursorDay).catch(console.error);
-
-      cursorDay = nextDayKey(cursorDay);
-      const startNextMs = endMs + 1;
-      if (cursorDay === nowDay) {
-        const tailSec = (now - startNextMs) / 1000;
-        addSeconds(domain, tailSec, cursorDay).catch(console.error);
-      } else {
-        cursorMs = startNextMs;
-      }
-    }
+  for (const { dayKey, seconds } of splitByDay(startMs, now)) {
+    addSeconds(domain, seconds, dayKey).catch(console.error);
   }
 
   closeSessionRecord(now);
@@ -643,6 +716,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     STATE.current.isIdle = idleState === 'idle' || idleState === 'locked';
   } catch (e) {
     console.warn('[TimeTracker] idle.queryState failed:', e);
+  }
+  try {
+    const win = await chrome.windows.getLastFocused();
+    STATE.current.isFocused = !!win?.focused;
+  } catch (e) {
+    console.warn('[TimeTracker] windows.getLastFocused failed:', e);
   }
   try {
     await recoverOpenSessions();

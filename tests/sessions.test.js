@@ -214,6 +214,101 @@ test('service-worker restart after a long gap closes the orphan at lastSeenMs', 
   assert.ok(sessions[1].startMs >= sessions[0].endMs, 'no overlapping records');
 });
 
+test('restart on a different domain closes the old session at lastSeenMs, not now', async () => {
+  const clock = installClock(T0);
+  const { chrome, env, storage, restartServiceWorker } = await loadExtension();
+
+  setActiveTab(env, 'https://site-a.example/', 1);
+  chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
+  await flush();
+  clock.advance(60_000);
+
+  chrome.alarms.onAlarm.fire({ name: 'sessionHeartbeat' });
+  await flush();
+  clock.advance(90_000); // suspended; user switched to B during the gap
+
+  setActiveTab(env, 'https://site-b.example/', 2);
+  await restartServiceWorker();
+  await flush();
+
+  clock.advance(30_000);
+  chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
+  await flush();
+
+  const sessions = await getAllSessions();
+  assert.equal(sessions.length, 2);
+  // Only the observed 60s count — the unobserved gap must not be attributed.
+  assert.equal(sessions[0].domain, 'site-a.example');
+  assert.equal(sessions[0].endMs, T0 + 60_000);
+  assert.equal(sessions[1].domain, 'site-b.example');
+  assert.equal(sessions[1].endMs - sessions[1].startMs, 30_000);
+
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 60);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 30);
+});
+
+test('closing a recovered session updates daily totals exactly once across restarts', async () => {
+  const clock = installClock(T0);
+  const { chrome, env, storage, restartServiceWorker } = await loadExtension();
+
+  setActiveTab(env, 'https://site-a.example/', 1);
+  chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
+  await flush();
+  clock.advance(60_000);
+
+  chrome.alarms.onAlarm.fire({ name: 'sessionHeartbeat' });
+  await flush();
+  clock.advance(10 * 60_000); // long suspension: orphan must close at lastSeenMs
+
+  setActiveTab(env, 'https://site-b.example/', 2);
+  await restartServiceWorker();
+  await flush();
+
+  clock.advance(30_000);
+  chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
+  await flush();
+
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 60);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 30);
+
+  // Repeated restarts must not re-apply the recovered session's totals.
+  await restartServiceWorker();
+  await flush();
+  await restartServiceWorker();
+  await flush();
+
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 60);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 30);
+
+  const closed = (await getAllSessions()).filter((s) => s.open === 0);
+  assert.equal(closed.length, 2);
+});
+
+test('recovery with the window unfocused cannot resume — session closes at lastSeenMs', async () => {
+  const clock = installClock(T0);
+  const { chrome, env, storage, restartServiceWorker } = await loadExtension();
+
+  setActiveTab(env, 'https://site-a.example/', 1);
+  chrome.tabs.onActivated.fire({ tabId: 1, windowId: 1 });
+  await flush();
+  clock.advance(60_000);
+
+  chrome.alarms.onAlarm.fire({ name: 'sessionHeartbeat' });
+  await flush();
+  clock.advance(90_000);
+
+  env.focused = false; // user left Chrome while the worker was suspended
+  await restartServiceWorker();
+  await flush();
+
+  const sessions = await getAllSessions();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].domain, 'site-a.example');
+  assert.equal(sessions[0].endMs, T0 + 60_000);
+  assert.equal(sessions[0].open, 0);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 60);
+});
+
 test('daily aggregates are still recorded alongside session records', async () => {
   const clock = installClock(T0);
   const { chrome, env, storage } = await loadExtension();
