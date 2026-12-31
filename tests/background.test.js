@@ -7,120 +7,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-const RealDate = Date;
-const realSetInterval = globalThis.setInterval;
-const WINDOW_ID_NONE = -1;
+import {
+  RealDate, WINDOW_ID_NONE, installClock, loadExtension, flush,
+  setActiveTab, secondsFor, registerCleanup,
+} from './harness.js';
 
 // Fixed reference instant: 2026-01-15T12:00:00Z (a Thursday, mid-day UTC).
 const DAY = '2026-01-15';
 const T0 = RealDate.UTC(2026, 0, 15, 12, 0, 0);
 
-let importCounter = 0;
-
-/**
- * Replaces the global Date with a controllable fake.
- * Both `Date.now()` and `new Date()` follow the fake clock.
- */
-function installClock(startMs) {
-  let now = startMs;
-  class FakeDate extends RealDate {
-    constructor(...args) {
-      if (args.length === 0) super(now);
-      else super(...args);
-    }
-    static now() { return now; }
-  }
-  globalThis.Date = FakeDate;
-  return { advance: (ms) => { now += ms; } };
-}
-
-function makeEvent() {
-  const fns = [];
-  return {
-    addListener: (fn) => fns.push(fn),
-    fire: (...args) => fns.forEach((fn) => fn(...args)),
-  };
-}
-
-/**
- * Installs a fresh chrome mock and imports a fresh instance of background.js.
- * The ?test=N query string bypasses the module cache so each test gets clean
- * STATE and clean listener registrations.
- */
-async function loadExtension() {
-  const storage = {};
-  const env = { activeTab: null, focused: true };
-
-  const chrome = {
-    storage: {
-      local: {
-        get: async (key) => {
-          if (typeof key === 'string') return { [key]: storage[key] };
-          const out = {};
-          for (const k of [].concat(key)) out[k] = storage[k];
-          return out;
-        },
-        set: async (obj) => { Object.assign(storage, obj); },
-      },
-    },
-    tabs: {
-      onActivated: makeEvent(),
-      onUpdated: makeEvent(),
-      onRemoved: makeEvent(),
-      onDetached: makeEvent(),
-      query: async () => (env.activeTab ? [env.activeTab] : []),
-    },
-    windows: {
-      onFocusChanged: makeEvent(),
-      getCurrent: (cb) => cb({ focused: env.focused }),
-      get: async () => ({ type: 'normal' }),
-      WINDOW_ID_NONE,
-    },
-    idle: {
-      onStateChanged: makeEvent(),
-      setDetectionInterval: () => {},
-    },
-    alarms: { create: () => {}, onAlarm: makeEvent() },
-    runtime: {
-      onInstalled: makeEvent(),
-      onStartup: makeEvent(),
-      onMessage: makeEvent(),
-    },
-    action: { setIcon: () => Promise.resolve() },
-  };
-
-  const intervalCallbacks = [];
-  globalThis.chrome = chrome;
-  globalThis.setInterval = (fn) => { intervalCallbacks.push(fn); return intervalCallbacks.length; };
-
-  await import(`../background.js?test=${++importCounter}`);
-
-  return { chrome, env, storage, intervalCallbacks };
-}
-
-/**
- * Lets recomputeTracking's debounced setTimeout(0) and the async storage
- * writes inside stopTiming/addSeconds run to completion.
- */
-async function flush() {
-  for (let i = 0; i < 6; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
-}
-
-function setActiveTab(env, url, tabId, windowId = 1) {
-  env.activeTab = { id: tabId, windowId, url, active: true };
-}
-
-function secondsFor(storage, domain, day = DAY) {
-  return storage.statsByDay?.[day]?.[domain];
-}
-
-test.after(() => {
-  globalThis.Date = RealDate;
-  globalThis.setInterval = realSetInterval;
-});
+registerCleanup();
 
 test('switching to a tab on a different domain saves the previous session', async () => {
   const clock = installClock(T0);
@@ -142,8 +38,8 @@ test('switching to a tab on a different domain saves the previous session', asyn
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 120);
-  assert.equal(secondsFor(storage, 'site-b.example'), 180);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 120);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 180);
 });
 
 test('navigating to a different domain in the same tab saves the previous session', async () => {
@@ -165,8 +61,8 @@ test('navigating to a different domain in the same tab saves the previous sessio
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 60);
-  assert.equal(secondsFor(storage, 'site-b.example'), 30);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 60);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 30);
 });
 
 test('switching between tabs on the same domain keeps accumulated time', async () => {
@@ -187,7 +83,7 @@ test('switching between tabs on the same domain keeps accumulated time', async (
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 120);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 120);
 });
 
 test('losing window focus saves the session; refocusing resumes without double counting', async () => {
@@ -211,7 +107,7 @@ test('losing window focus saves the session; refocusing resumes without double c
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 120);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 120);
 });
 
 test('going idle stops tracking and becoming active resumes it', async () => {
@@ -235,7 +131,7 @@ test('going idle stops tracking and becoming active resumes it', async () => {
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 90);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 90);
 });
 
 test('several switches accumulate per-domain without losing or double counting time', async () => {
@@ -271,8 +167,8 @@ test('several switches accumulate per-domain without losing or double counting t
   chrome.windows.onFocusChanged.fire(WINDOW_ID_NONE);
   await flush();
 
-  assert.equal(secondsFor(storage, 'site-a.example'), 120);
-  assert.equal(secondsFor(storage, 'site-b.example'), 90);
+  assert.equal(secondsFor(storage, 'site-a.example', DAY), 120);
+  assert.equal(secondsFor(storage, 'site-b.example', DAY), 90);
 
   const total = Object.values(storage.statsByDay[DAY]).reduce((a, b) => a + b, 0);
   assert.equal(total, 210);
